@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Sabita&amp;Misha</string>
+    <string name="widget_description">Animated 3D Sabita&amp;Misha battery widget that changes style and mood as your battery changes.</string>
+    <string name="notification_channel_name">Sabita&amp;Misha Live Icon</string>
+    <string name="notification_channel_desc">Shows your live custom Sabita&amp;Misha battery icon and percentage in the status bar.</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_styles">Styles</string>
+    <string name="nav_status_bar">Status Bar</string>
+    <string name="accessibility_service_summary">Replace system status bar with Sabita&amp;Misha bar</string>
+    <string name="accessibility_service_desc">Displays your custom Sabita&amp;Misha status bar cleanly above the system status bar so old icons do not overlap. This app never reads, collects, or shares any screen content.</string>
+</resources>

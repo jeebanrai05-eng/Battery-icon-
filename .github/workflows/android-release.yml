@@ -1,0 +1,206 @@
+name: Build & Publish Android Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Visible versionName (can remain unchanged for bug-fix builds)"
+        required: true
+        type: string
+        default: "1.0"
+      version_code:
+        description: "Strictly increasing versionCode integer (must exceed installed build)"
+        required: true
+        type: string
+        default: "2"
+      force_update:
+        description: "Require users to install this update before using the app"
+        required: false
+        type: boolean
+        default: false
+      min_supported_version_code:
+        description: "Minimum versionCode allowed to continue without updating"
+        required: false
+        type: string
+        default: "1"
+      release_notes:
+        description: "Release notes shown inside the Update Available dialog"
+        required: false
+        type: string
+        default: "Bug fixes and performance improvements."
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ github.event.inputs.version_code }}
+          INPUT_FORCE_UPDATE: ${{ github.event.inputs.force_update }}
+          INPUT_MIN_SUPPORTED: ${{ github.event.inputs.min_supported_version_code }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION_NAME="${INPUT_VERSION_NAME}"
+            VERSION_CODE="${INPUT_VERSION_CODE}"
+            FORCE_UPDATE="${INPUT_FORCE_UPDATE}"
+            MIN_SUPPORTED="${INPUT_MIN_SUPPORTED}"
+            TAG_NAME="v${VERSION_NAME}-b${VERSION_CODE}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+            TAG_NAME="${RAW_TAG}"
+            # Supports both "v1.2" and bug-fix tags like "v1.0-b2" or "v1.0+2"
+            VERSION_NAME="$(echo "${RAW_TAG}" | sed -E 's/^[vV]//; s/(\+|-b|build)[0-9]+$//')"
+            TAG_BUILD="$(echo "${RAW_TAG}" | sed -nE 's/.*(\+|-b|build)([0-9]+)$/\2/p')"
+            if [ -n "${TAG_BUILD}" ]; then
+              VERSION_CODE="${TAG_BUILD}"
+            else
+              VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
+            fi
+            FORCE_UPDATE="false"
+            MIN_SUPPORTED="1"
+          fi
+
+          if ! [[ "${VERSION_CODE}" =~ ^[0-9]+$ ]] || [ "${VERSION_CODE}" -le 0 ]; then
+            echo "Invalid versionCode: ${VERSION_CODE}" >&2
+            exit 1
+          fi
+
+          if ! [[ "${MIN_SUPPORTED}" =~ ^[0-9]+$ ]]; then
+            MIN_SUPPORTED="1"
+          fi
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "force_update=${FORCE_UPDATE}" >> "$GITHUB_OUTPUT"
+          echo "min_supported=${MIN_SUPPORTED}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure consistent signing keystore
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${STORE_PASSWORD}" ] && [ -n "${KEY_PASSWORD}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
+            echo "build_type=release" >> "$GITHUB_OUTPUT"
+            echo "gradle_task=assembleRelease" >> "$GITHUB_OUTPUT"
+          else
+            echo "No release keystore secrets configured; building with consistent debug.keystore."
+            if [ ! -f "${GITHUB_WORKSPACE}/debug.keystore" ] && [ -f "${GITHUB_WORKSPACE}/debug.keystore.base64" ]; then
+              base64 --decode "${GITHUB_WORKSPACE}/debug.keystore.base64" > "${GITHUB_WORKSPACE}/debug.keystore"
+            fi
+            echo "build_type=debug" >> "$GITHUB_OUTPUT"
+            echo "gradle_task=assembleDebug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build signed APK with embedded GitHub repository
+        shell: bash
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:${{ steps.signing.outputs.gradle_task }} \
+            -PappVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PgithubOwner="${{ github.repository_owner }}" \
+            -PgithubRepo="${{ github.event.repository.name }}" \
+            --no-daemon
+
+      - name: Prepare release APK and update.json manifest
+        id: pkg
+        shell: bash
+        env:
+          RELEASE_NOTES_INPUT: ${{ github.event.inputs.release_notes }}
+          BUILD_TYPE: ${{ steps.signing.outputs.build_type }}
+          VER_NAME: ${{ steps.meta.outputs.version_name }}
+          VER_CODE: ${{ steps.meta.outputs.version_code }}
+          FORCE_UPD: ${{ steps.meta.outputs.force_update }}
+          MIN_SUP: ${{ steps.meta.outputs.min_supported }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          GITHUB_REPO_FULL: ${{ github.repository }}
+        run: |
+          mkdir -p release_assets
+          SOURCE_APK="$(find "app/build/outputs/apk/${BUILD_TYPE}" -name '*.apk' | head -n 1)"
+          if [ -z "${SOURCE_APK}" ] || [ ! -f "${SOURCE_APK}" ]; then
+            echo "Built APK not found under app/build/outputs/apk/${BUILD_TYPE}" >&2
+            exit 1
+          fi
+
+          SAFE_VER_NAME="$(echo "${VER_NAME}" | tr -cd 'A-Za-z0-9._-')"
+          APK_NAME="SabitaMisha-v${SAFE_VER_NAME}-b${VER_CODE}.apk"
+          cp "${SOURCE_APK}" "release_assets/${APK_NAME}"
+
+          APK_SHA256="$(sha256sum "release_assets/${APK_NAME}" | awk '{print $1}')"
+          APK_SIZE="$(stat -c%s "release_assets/${APK_NAME}")"
+          APK_URL="https://github.com/${GITHUB_REPO_FULL}/releases/download/${TAG_NAME}/${APK_NAME}"
+
+          export APK_SHA256 APK_SIZE APK_URL
+
+          python3 - <<'PY'
+          import json, os
+
+          notes = (os.environ.get("RELEASE_NOTES_INPUT") or "").strip()
+          if not notes:
+              notes = f"Release {os.environ['TAG_NAME']} — bug fixes and performance improvements."
+
+          manifest = {
+              "versionCode": int(os.environ["VER_CODE"]),
+              "versionName": os.environ["VER_NAME"],
+              "apkUrl": os.environ["APK_URL"],
+              "apkSha256": os.environ["APK_SHA256"],
+              "apkSizeBytes": int(os.environ["APK_SIZE"]),
+              "releaseNotes": notes,
+              "forceUpdate": os.environ["FORCE_UPD"].lower() == "true",
+              "minSupportedVersionCode": int(os.environ["MIN_SUP"]),
+          }
+
+          with open("release_assets/update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          with open("release_assets/release_notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          PY
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK and update.json to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: "Sabita&Misha v${{ steps.meta.outputs.version_name }} (Build ${{ steps.meta.outputs.version_code }})"
+          body_path: release_assets/release_notes.md
+          files: |
+            release_assets/${{ steps.pkg.outputs.apk_name }}
+            release_assets/update.json
+          fail_on_unmatched_files: true
