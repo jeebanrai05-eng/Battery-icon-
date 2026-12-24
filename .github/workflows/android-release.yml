@@ -10,7 +10,7 @@ on:
         description: "Visible versionName (can remain unchanged for bug-fix builds)"
         required: true
         type: string
-        default: "1.0"
+        default: "2.0.1"
       version_code:
         description: "Strictly increasing versionCode integer (must exceed installed build)"
         required: true
@@ -30,7 +30,7 @@ on:
         description: "Release notes shown inside the Update Available dialog"
         required: false
         type: string
-        default: "Bug fixes and performance improvements."
+        default: "Sabita&Misha v2.0.1: Premium Dark Glass Battery Dashboard, live telemetry cards, and smooth animations."
 
 permissions:
   contents: write

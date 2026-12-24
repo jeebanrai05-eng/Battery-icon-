@@ -23,8 +23,8 @@ android {
     val githubRepo = ((project.findProperty("githubRepo") as? String) ?: System.getenv("GITHUB_REPO") ?: "")
       .trim().replace("\"", "").replace("\\", "")
 
-    versionCode = propVersionCode ?: 1
-    versionName = propVersionName ?: "1.0"
+    versionCode = propVersionCode ?: 2
+    versionName = propVersionName ?: "2.0.1"
 
     buildConfigField("String", "GITHUB_OWNER", "\"$githubOwner\"")
     buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")

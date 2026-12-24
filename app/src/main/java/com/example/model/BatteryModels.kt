@@ -254,16 +254,19 @@ enum class StatusBarAvatarMode(val id: String, val label: String) {
 }
 
 data class BatterySnapshot(
-    val level: Int = 78,
+    val level: Int = 0,
+    val levelAvailable: Boolean = true,
     val isCharging: Boolean = false,
-    val powerSource: String = "Battery",
-    val healthLabel: String = "Good",
-    val temperatureC: Float = 28.5f,
-    val voltageMv: Int = 3980,
-    val technology: String = "Li-ion",
-    val statusLabel: String = "Discharging"
+    val powerSource: String = "Not Available",
+    val healthLabel: String = "Not Available",
+    val healthAvailable: Boolean = false,
+    val temperatureC: Float? = null,
+    val voltageMv: Int? = null,
+    val technology: String? = null,
+    val statusLabel: String = "Unknown"
 ) {
     val mood: BatteryMood get() = BatteryMood.from(level, isCharging)
+    val voltageVolts: Float? get() = voltageMv?.takeIf { it > 0 }?.let { it / 1000f }
 }
 
 data class AppPrefsState(

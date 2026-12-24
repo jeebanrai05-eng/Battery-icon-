@@ -182,8 +182,9 @@ object MashaBitmapRenderer {
             color = subColor
             textSize = heightPx * 0.115f
         }
+        val tempText = snapshot.temperatureC?.let { " • ${"%.1f".format(it)}°C" }.orEmpty()
         canvas.drawText(
-            "${style.displayName} • ${snapshot.powerSource} • ${"%.1f".format(snapshot.temperatureC)}°C",
+            "${style.displayName} • ${snapshot.powerSource}$tempText",
             contentLeft,
             heightPx * 0.45f,
             subPaint
