@@ -100,8 +100,8 @@ fun AppUpdateCard(
 
     val statusColor by animateColorAsState(
         targetValue = when (updateState) {
-            is UpdateUiState.UpToDate -> Color(0xFF2E7D32)
-            is UpdateUiState.Available -> if (updateState.isForced) Color(0xFFC62828) else MaterialTheme.colorScheme.primary
+            is UpdateUiState.UpToDate -> Color(0xFF2EE8A5)
+            is UpdateUiState.Available -> if (updateState.isForced) Color(0xFFFF5277) else MaterialTheme.colorScheme.primary
             is UpdateUiState.Error -> MaterialTheme.colorScheme.error
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         },
@@ -151,7 +151,7 @@ fun AppUpdateCard(
                         Icon(
                             imageVector = Icons.Default.Check,
                             contentDescription = "Up to date",
-                            tint = Color(0xFF2E7D32),
+                            tint = Color(0xFF2EE8A5),
                             modifier = Modifier.size(22.dp)
                         )
                     } else {
@@ -222,13 +222,23 @@ fun AppUpdateCard(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier.testTag("check_updates_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Check updates",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Check", style = MaterialTheme.typography.labelLarge)
+                        if (updateState is UpdateUiState.Checking) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Checking…", style = MaterialTheme.typography.labelLarge)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Check updates",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Check", style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
             }

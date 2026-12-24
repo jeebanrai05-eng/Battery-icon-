@@ -37,7 +37,14 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     private val _showDialog = MutableStateFlow(false)
     val showDialog: StateFlow<Boolean> = _showDialog.asStateFlow()
 
+    private val _statusToast = MutableStateFlow<String?>(null)
+    val statusToast: StateFlow<String?> = _statusToast.asStateFlow()
+
     val isBuiltInRepo: Boolean get() = repository.isBuiltInRepoConfigured()
+
+    fun clearStatusToast() {
+        _statusToast.value = null
+    }
 
     fun autoCheckOnLaunchIfNeeded() {
         val config = repository.getRepoConfig() ?: run {
@@ -52,6 +59,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         val config = repository.getRepoConfig()
         if (config == null) {
             _updateState.value = UpdateUiState.NotConfigured
+            _statusToast.value = "Please enter your GitHub repository first"
             return
         }
         checkForUpdates(config = config, userInitiated = true)
@@ -84,6 +92,9 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                 if (info == null) {
                     _updateState.value = UpdateUiState.UpToDate(installedVersion, _lastCheckedMillis.value)
                     _showDialog.value = false
+                    if (userInitiated) {
+                        _statusToast.value = "Already up to date: v${installedVersion.versionName} (Build ${installedVersion.versionCode})"
+                    }
                 } else {
                     val isForced = info.isMandatoryFor(installedVersion.versionCode)
                     _updateState.value = UpdateUiState.Available(
@@ -94,15 +105,20 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                     if (userInitiated || isForced || !repository.isOptionalUpdateDismissed(info.versionCode)) {
                         _showDialog.value = true
                     }
+                    if (userInitiated) {
+                        _statusToast.value = "New update found: v${info.versionName} (Build ${info.versionCode})"
+                    }
                 }
             }.onFailure { err ->
                 if (userInitiated) {
+                    val msg = err.message ?: "Unable to check GitHub for updates."
                     _updateState.value = UpdateUiState.Error(
-                        message = err.message ?: "Unable to check GitHub for updates.",
+                        message = msg,
                         info = null,
                         isForced = false,
                         canRetry = true
                     )
+                    _statusToast.value = msg
                 } else {
                     // Fail silently on background launch check so offline users aren't interrupted
                     _updateState.value = UpdateUiState.Idle

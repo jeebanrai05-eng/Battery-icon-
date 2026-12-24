@@ -116,6 +116,7 @@ private fun MashaBatteryApp(
     val updateState by updateViewModel.updateState.collectAsStateWithLifecycle()
     val updateRepoConfig by updateViewModel.repoConfig.collectAsStateWithLifecycle()
     val showUpdateDialog by updateViewModel.showDialog.collectAsStateWithLifecycle()
+    val updateToast by updateViewModel.statusToast.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -142,6 +143,12 @@ private fun MashaBatteryApp(
         val msg = uiState.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.clearSnackbar()
+    }
+
+    LaunchedEffect(updateToast) {
+        val msg = updateToast ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        updateViewModel.clearStatusToast()
     }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(

@@ -223,13 +223,17 @@ jobs:
               json.dump(manifest, f, indent=2)
               f.write("\n")
 
+          with open("release_assets/version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
           with open("release_assets/release_notes.md", "w", encoding="utf-8") as f:
               f.write(notes + "\n")
           PY
 
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APK and update.json to GitHub Release
+      - name: Upload APK, version.json and update.json to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}
@@ -238,4 +242,5 @@ jobs:
           files: |
             release_assets/${{ steps.pkg.outputs.apk_name }}
             release_assets/update.json
+            release_assets/version.json
           fail_on_unmatched_files: true
