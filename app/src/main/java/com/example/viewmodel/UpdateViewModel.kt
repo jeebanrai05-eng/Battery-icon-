@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.update.GitHubRepoConfig
 import com.example.data.update.GitHubUpdateRepository
 import com.example.data.update.InstalledAppVersion
+import com.example.data.update.UpdateCheckResult
 import com.example.data.update.UpdateReleaseInfo
 import com.example.data.update.UpdateUiState
 import kotlinx.coroutines.Job
@@ -88,25 +89,41 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         activeJob = viewModelScope.launch {
             val result = repository.checkForUpdate(config)
             _lastCheckedMillis.value = repository.getLastCheckedMillis()
-            result.onSuccess { info ->
-                if (info == null) {
-                    _updateState.value = UpdateUiState.UpToDate(installedVersion, _lastCheckedMillis.value)
-                    _showDialog.value = false
-                    if (userInitiated) {
-                        _statusToast.value = "Already up to date: v${installedVersion.versionName} (Build ${installedVersion.versionCode})"
+            result.onSuccess { outcome ->
+                when (outcome) {
+                    UpdateCheckResult.UpToDate -> {
+                        _updateState.value = UpdateUiState.UpToDate(installedVersion, _lastCheckedMillis.value)
+                        _showDialog.value = false
+                        if (userInitiated) {
+                            _statusToast.value = "Already up to date: v${installedVersion.versionName} (Build ${installedVersion.versionCode})"
+                        }
                     }
-                } else {
-                    val isForced = info.isMandatoryFor(installedVersion.versionCode)
-                    _updateState.value = UpdateUiState.Available(
-                        info = info,
-                        installed = installedVersion,
-                        isForced = isForced
-                    )
-                    if (userInitiated || isForced || !repository.isOptionalUpdateDismissed(info.versionCode)) {
-                        _showDialog.value = true
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        val info = outcome.info
+                        val isForced = info.isMandatoryFor(installedVersion.versionCode)
+                        _updateState.value = UpdateUiState.Available(
+                            info = info,
+                            installed = installedVersion,
+                            isForced = isForced
+                        )
+                        if (userInitiated || isForced || !repository.isOptionalUpdateDismissed(info.versionCode)) {
+                            _showDialog.value = true
+                        }
+                        if (userInitiated) {
+                            _statusToast.value = "New update found: v${info.versionName} (Build ${info.versionCode})"
+                        }
                     }
-                    if (userInitiated) {
-                        _statusToast.value = "New update found: v${info.versionName} (Build ${info.versionCode})"
+                    is UpdateCheckResult.NewerVersionNeedsHigherBuildCode -> {
+                        val msg = "New release v${outcome.info.versionName} found on GitHub, but its versionCode (${outcome.info.versionCode}) must be > ${outcome.installed.versionCode} to install."
+                        _updateState.value = UpdateUiState.Error(
+                            message = msg,
+                            info = null,
+                            isForced = false,
+                            canRetry = true
+                        )
+                        if (userInitiated) {
+                            _statusToast.value = msg
+                        }
                     }
                 }
             }.onFailure { err ->

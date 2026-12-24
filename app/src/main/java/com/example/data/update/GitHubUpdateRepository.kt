@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -27,7 +28,19 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 
 /**
- * Production GitHub Releases + update.json self-update repository.
+ * Result of checking GitHub Releases & version.json against the installed app version.
+ */
+sealed interface UpdateCheckResult {
+    data object UpToDate : UpdateCheckResult
+    data class UpdateAvailable(val info: UpdateReleaseInfo) : UpdateCheckResult
+    data class NewerVersionNeedsHigherBuildCode(
+        val info: UpdateReleaseInfo,
+        val installed: InstalledAppVersion
+    ) : UpdateCheckResult
+}
+
+/**
+ * Production GitHub Releases + version.json/update.json self-update repository.
  * Zero external HTTP/JSON libraries to keep APK size minimal.
  */
 class GitHubUpdateRepository(private val context: Context) {
@@ -136,7 +149,7 @@ class GitHubUpdateRepository(private val context: Context) {
 
     suspend fun checkForUpdate(
         config: GitHubRepoConfig
-    ): Result<UpdateReleaseInfo?> = withContext(Dispatchers.IO) {
+    ): Result<UpdateCheckResult> = withContext(Dispatchers.IO) {
         if (!config.isValid) {
             return@withContext Result.failure(IllegalArgumentException("Invalid GitHub owner/repository name."))
         }
@@ -145,39 +158,78 @@ class GitHubUpdateRepository(private val context: Context) {
         }
 
         try {
-            val parsedInfo = try {
-                fetchFromLatestRelease(config)
+            val candidates = mutableListOf<UpdateReleaseInfo>()
+            var lastHttpError: HttpStatusException? = null
+            var lastParseError: Exception? = null
+
+            // 1. Inspect recent GitHub Releases (includes pre-releases, skips drafts)
+            try {
+                candidates += fetchFromReleasesList(config)
             } catch (e: HttpStatusException) {
-                if (e.code == 404) {
-                    // Fallback: check version.json directly from the repo default branch
-                    fetchFromRawVersionJson(config)
-                        ?: throw e
+                if (e.code == 403 || e.code == 429) {
+                    lastHttpError = e
                 } else {
-                    throw e
+                    lastHttpError = e
                 }
-            } catch (e: IllegalStateException) {
-                // Release exists without update.json / version.json / versionCode metadata: try raw version.json
-                fetchFromRawVersionJson(config) ?: throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastParseError = e
             }
+
+            // 2. Also inspect raw version.json / update.json with CDN cache-busting so neither hides the other
+            try {
+                fetchFromRawVersionJson(config)?.let { candidates += it }
+            } catch (e: HttpStatusException) {
+                if (lastHttpError == null) lastHttpError = e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (lastParseError == null) lastParseError = e
+            }
+
+            if (candidates.isEmpty()) {
+                lastHttpError?.let { throw it }
+                lastParseError?.let { throw it }
+                throw HttpStatusException(404)
+            }
+
+            // Pick best candidate: highest versionCode first, then highest SemVer versionName
+            val bestCandidate = candidates.maxWith(
+                Comparator { a, b ->
+                    val codeCmp = a.versionCode.compareTo(b.versionCode)
+                    if (codeCmp != 0) codeCmp else compareSemVer(a.versionName, b.versionName)
+                }
+            )
 
             prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
 
             val installed = getInstalledVersion()
-            if (parsedInfo.versionCode <= installed.versionCode) {
-                clearStaleUpdateFiles()
-                Result.success(null)
-            } else {
-                // Validate download URL immediately before presenting Update dialog
-                UpdateSecurityVerifier.validateAllowedHttpsUrl(parsedInfo.apkUrl).getOrElse {
-                    return@withContext Result.failure(it)
+            return@withContext when {
+                bestCandidate.versionCode > installed.versionCode -> {
+                    UpdateSecurityVerifier.validateAllowedHttpsUrl(bestCandidate.apkUrl).getOrElse {
+                        return@withContext Result.failure(it)
+                    }
+                    Result.success(UpdateCheckResult.UpdateAvailable(bestCandidate))
                 }
-                Result.success(parsedInfo)
+                compareSemVer(bestCandidate.versionName, installed.versionName) > 0 -> {
+                    Result.success(
+                        UpdateCheckResult.NewerVersionNeedsHigherBuildCode(
+                            info = bestCandidate,
+                            installed = installed
+                        )
+                    )
+                }
+                else -> {
+                    clearStaleUpdateFiles()
+                    Result.success(UpdateCheckResult.UpToDate)
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: HttpStatusException) {
             val friendly = when (e.code) {
-                404 -> "No published GitHub release or version.json found for ${config.slug} yet."
+                404 -> "No public release or version.json found for ${config.slug}. If the repo is Private, make it Public or publish a Release."
                 403, 429 -> "GitHub rate limit reached. Please try again in a few minutes."
                 else -> "GitHub update check failed (HTTP ${e.code})."
             }
@@ -191,28 +243,47 @@ class GitHubUpdateRepository(private val context: Context) {
         }
     }
 
-    private fun fetchFromLatestRelease(config: GitHubRepoConfig): UpdateReleaseInfo {
-        val apiUrl = "https://api.github.com/repos/${config.owner}/${config.repo}/releases/latest"
-        val releaseJsonText = fetchTextStrict(apiUrl, accept = "application/vnd.github+json")
-        val releaseJson = JSONObject(releaseJsonText)
+    private fun fetchFromReleasesList(config: GitHubRepoConfig): List<UpdateReleaseInfo> {
+        val apiUrl = "https://api.github.com/repos/${config.owner}/${config.repo}/releases?per_page=10"
+        val responseText = fetchTextStrict(apiUrl, accept = "application/vnd.github+json")
+        val releases = JSONArray(responseText)
+        val parsed = mutableListOf<UpdateReleaseInfo>()
 
+        for (rIdx in 0 until releases.length()) {
+            val releaseJson = releases.optJSONObject(rIdx) ?: continue
+            if (releaseJson.optBoolean("draft", false)) continue
+
+            val candidate = parseSingleReleaseObject(releaseJson)
+            if (candidate != null) {
+                parsed += candidate
+            }
+        }
+        return parsed
+    }
+
+    private fun parseSingleReleaseObject(releaseJson: JSONObject): UpdateReleaseInfo? {
         val assets = releaseJson.optJSONArray("assets")
         var manifestAssetUrl: String? = null
         var apkAssetUrl: String? = null
+        var apkAssetName: String? = null
         var apkAssetSize = 0L
         var apkDigestFromAsset: String? = null
 
         if (assets != null) {
             for (i in 0 until assets.length()) {
                 val asset = assets.optJSONObject(i) ?: continue
-                val name = asset.optString("name", "").lowercase()
+                val name = asset.optString("name", "")
+                val lower = name.lowercase()
                 val downloadUrl = asset.optString("browser_download_url", "")
-                if ((name == MANIFEST_FILE_NAME || name == VERSION_FILE_NAME) && downloadUrl.isNotBlank()) {
-                    manifestAssetUrl = downloadUrl
-                } else if (name.endsWith(".apk") && apkAssetUrl == null && downloadUrl.isNotBlank()) {
+                if ((lower == MANIFEST_FILE_NAME || lower == VERSION_FILE_NAME) && downloadUrl.isNotBlank()) {
+                    // Prefer version.json or update.json; keep whichever is found
+                    if (manifestAssetUrl == null || lower == MANIFEST_FILE_NAME) {
+                        manifestAssetUrl = downloadUrl
+                    }
+                } else if (lower.endsWith(".apk") && apkAssetUrl == null && downloadUrl.isNotBlank()) {
                     apkAssetUrl = downloadUrl
+                    apkAssetName = name
                     apkAssetSize = asset.optLong("size", 0L)
-                    // GitHub API v2025+ exposes asset digest ("sha256:...") when available
                     val rawDigest = asset.optString("digest", "")
                     apkDigestFromAsset = UpdateSecurityVerifier.normalizeSha256(rawDigest)
                 }
@@ -224,36 +295,42 @@ class GitHubUpdateRepository(private val context: Context) {
         val releasePageUrl = releaseJson.optString("html_url", "").takeIf { it.startsWith("https://") }
         val publishedAt = releaseJson.optString("published_at", "").takeIf { it.isNotBlank() }
 
-        return if (manifestAssetUrl != null) {
-            val manifestText = fetchTextStrict(manifestAssetUrl, accept = "application/json")
-            parseManifestJson(
-                manifestJson = JSONObject(manifestText),
-                fallbackTag = tagName,
-                fallbackNotes = releaseNotesFallback,
-                fallbackApkUrl = apkAssetUrl,
-                fallbackApkSize = apkAssetSize,
-                fallbackSha256 = apkDigestFromAsset,
-                releasePageUrl = releasePageUrl,
-                publishedAt = publishedAt
-            )
-        } else {
-            parseReleaseFallback(
-                releaseJson = releaseJson,
-                apkAssetUrl = apkAssetUrl,
-                apkAssetSize = apkAssetSize,
-                apkSha256 = apkDigestFromAsset,
-                releasePageUrl = releasePageUrl,
-                publishedAt = publishedAt
-            )
+        return try {
+            if (manifestAssetUrl != null) {
+                val manifestText = fetchTextStrict(manifestAssetUrl, accept = "application/json")
+                parseManifestJson(
+                    manifestJson = JSONObject(manifestText),
+                    fallbackTag = tagName,
+                    fallbackNotes = releaseNotesFallback,
+                    fallbackApkUrl = apkAssetUrl,
+                    fallbackApkSize = apkAssetSize,
+                    fallbackSha256 = apkDigestFromAsset,
+                    releasePageUrl = releasePageUrl,
+                    publishedAt = publishedAt
+                )
+            } else {
+                parseReleaseFallback(
+                    releaseJson = releaseJson,
+                    apkAssetUrl = apkAssetUrl,
+                    apkAssetName = apkAssetName,
+                    apkAssetSize = apkAssetSize,
+                    apkSha256 = apkDigestFromAsset,
+                    releasePageUrl = releasePageUrl,
+                    publishedAt = publishedAt
+                )
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
     private fun fetchFromRawVersionJson(config: GitHubRepoConfig): UpdateReleaseInfo? {
+        val cacheBust = System.currentTimeMillis()
         val candidates = listOf(
-            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/main/$VERSION_FILE_NAME",
-            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/master/$VERSION_FILE_NAME",
-            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/main/$MANIFEST_FILE_NAME",
-            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/master/$MANIFEST_FILE_NAME"
+            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/main/$VERSION_FILE_NAME?t=$cacheBust",
+            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/master/$VERSION_FILE_NAME?t=$cacheBust",
+            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/main/$MANIFEST_FILE_NAME?t=$cacheBust",
+            "https://raw.githubusercontent.com/${config.owner}/${config.repo}/master/$MANIFEST_FILE_NAME?t=$cacheBust"
         )
         for (url in candidates) {
             try {
@@ -273,6 +350,8 @@ class GitHubUpdateRepository(private val context: Context) {
                 if (e.code == 404) continue
                 throw e
             } catch (_: org.json.JSONException) {
+                continue
+            } catch (_: IllegalStateException) {
                 continue
             }
         }
@@ -485,24 +564,26 @@ class GitHubUpdateRepository(private val context: Context) {
     private fun parseReleaseFallback(
         releaseJson: JSONObject,
         apkAssetUrl: String?,
+        apkAssetName: String?,
         apkAssetSize: Long,
         apkSha256: String?,
         releasePageUrl: String?,
         publishedAt: String?
     ): UpdateReleaseInfo {
         if (apkAssetUrl.isNullOrBlank()) {
-            throw IllegalStateException("Latest GitHub release has no .apk file or update.json attached.")
+            throw IllegalStateException("Latest GitHub release has no .apk file or version.json attached.")
         }
         val tagName = releaseJson.optString("tag_name", "").trim()
         val body = releaseJson.optString("body", "").trim()
 
-        // Extract optional build number from tag like "v1.0+2", "v1.0-b2", or body "versionCode: 2"
-        val bodyCode = Regex("(?i)versionCode\\s*[:=]\\s*(\\d+)").find(body)?.groupValues?.get(1)?.toLongOrNull()
+        // Extract build number from body, tag, OR APK filename (e.g. SabitaMisha-v2.0.1-b3.apk)
+        val bodyCode = Regex("(?i)(?:versionCode|version_code|build)\\s*[:=]?\\s*(\\d+)").find(body)?.groupValues?.get(1)?.toLongOrNull()
         val tagCode = Regex("(?i)(?:\\+|[-_.]b|build[-_]?)(\\d+)$").find(tagName)?.groupValues?.get(1)?.toLongOrNull()
-        val versionCode = bodyCode ?: tagCode
-            ?: throw IllegalStateException(
-                "Release is missing update.json and versionCode metadata. Use the included GitHub Actions workflow."
-            )
+        val apkFileCode = apkAssetName?.let {
+            Regex("(?i)(?:\\+|[-_.]b|build[-_]?)(\\d+)(?=\\.apk$)").find(it)?.groupValues?.get(1)?.toLongOrNull()
+        }
+        val versionCode = bodyCode ?: tagCode ?: apkFileCode
+            ?: getInstalledVersion().versionCode
         val versionName = tagName
             .removePrefix("v").removePrefix("V")
             .replace(Regex("(?i)(?:\\+|[-_.]b|build[-_]?)\\d+$"), "")
@@ -510,7 +591,7 @@ class GitHubUpdateRepository(private val context: Context) {
             .ifBlank { "1.0" }
         val force = body.contains("[force]", ignoreCase = true) ||
             body.contains("forceUpdate: true", ignoreCase = true)
-        val minSupported = Regex("(?i)minSupportedVersionCode\\s*[:=]\\s*(\\d+)")
+        val minSupported = Regex("(?i)(?:minSupportedVersionCode|min_supported_version_code)\\s*[:=]\\s*(\\d+)")
             .find(body)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
 
         return UpdateReleaseInfo(
@@ -526,6 +607,22 @@ class GitHubUpdateRepository(private val context: Context) {
             releasePageUrl = releasePageUrl,
             publishedAt = publishedAt
         )
+    }
+
+    private fun compareSemVer(a: String, b: String): Int {
+        val partsA = a.removePrefix("v").removePrefix("V")
+            .substringBefore("-").substringBefore("+")
+            .split(".").map { it.trim().toIntOrNull() ?: 0 }
+        val partsB = b.removePrefix("v").removePrefix("V")
+            .substringBefore("-").substringBefore("+")
+            .split(".").map { it.trim().toIntOrNull() ?: 0 }
+        val maxLen = maxOf(partsA.size, partsB.size)
+        for (i in 0 until maxLen) {
+            val va = partsA.getOrElse(i) { 0 }
+            val vb = partsB.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
     }
 
     private fun fetchTextStrict(rawUrl: String, accept: String): String {
@@ -567,7 +664,11 @@ class GitHubUpdateRepository(private val context: Context) {
                 requestMethod = "GET"
                 setRequestProperty("Accept", accept)
                 setRequestProperty("User-Agent", "SabitaMisha-Android-Updater/${BuildConfig.VERSION_NAME}")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                setRequestProperty("Pragma", "no-cache")
+                if (validated.host.equals("api.github.com", ignoreCase = true)) {
+                    setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                }
                 useCaches = false
             }
             val code = conn.responseCode
@@ -597,7 +698,7 @@ class GitHubUpdateRepository(private val context: Context) {
 
         private const val MANIFEST_FILE_NAME = "update.json"
         private const val VERSION_FILE_NAME = "version.json"
-        private const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L // 6 hours
+        private const val AUTO_CHECK_INTERVAL_MS = 15L * 60L * 1000L // 15 minutes
         private const val CONNECT_TIMEOUT_MS = 12_000
         private const val CHECK_TIMEOUT_MS = 15_000
         private const val DOWNLOAD_TIMEOUT_MS = 45_000

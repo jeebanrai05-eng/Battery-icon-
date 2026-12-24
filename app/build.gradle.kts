@@ -19,9 +19,9 @@ android {
     val propVersionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull()
     val propVersionName = (project.findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() }
     val githubOwner = ((project.findProperty("githubOwner") as? String) ?: System.getenv("GITHUB_OWNER") ?: "")
-      .trim().replace("\"", "").replace("\\", "")
+      .trim().ifEmpty { "jeebanrai05-eng" }.replace("\"", "").replace("\\", "")
     val githubRepo = ((project.findProperty("githubRepo") as? String) ?: System.getenv("GITHUB_REPO") ?: "")
-      .trim().replace("\"", "").replace("\\", "")
+      .trim().ifEmpty { "Battery-icon-" }.replace("\"", "").replace("\\", "")
 
     versionCode = propVersionCode ?: 2
     versionName = propVersionName ?: "2.0.1"
