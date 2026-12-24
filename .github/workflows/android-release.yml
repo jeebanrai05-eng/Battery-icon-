@@ -43,14 +43,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK licenses are accepted
+        shell: bash
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -x "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
@@ -109,14 +118,32 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${STORE_PASSWORD}" ] && [ -n "${KEY_PASSWORD}" ]; then
-            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
+            echo "::add-mask::${ANDROID_KEYSTORE_BASE64}"
+            echo "::add-mask::${STORE_PASSWORD}"
+            echo "::add-mask::${KEY_PASSWORD}"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
+            keytool -list -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass "${STORE_PASSWORD}" > /dev/null
             echo "build_type=release" >> "$GITHUB_OUTPUT"
             echo "gradle_task=assembleRelease" >> "$GITHUB_OUTPUT"
           else
-            echo "No release keystore secrets configured; building with consistent debug.keystore."
-            if [ ! -f "${GITHUB_WORKSPACE}/debug.keystore" ] && [ -f "${GITHUB_WORKSPACE}/debug.keystore.base64" ]; then
-              base64 --decode "${GITHUB_WORKSPACE}/debug.keystore.base64" > "${GITHUB_WORKSPACE}/debug.keystore"
+            echo "No release keystore secrets configured; preparing consistent debug.keystore."
+            if [ ! -s "${GITHUB_WORKSPACE}/debug.keystore" ] && [ -s "${GITHUB_WORKSPACE}/debug.keystore.base64" ]; then
+              tr -d '[:space:]' < "${GITHUB_WORKSPACE}/debug.keystore.base64" | base64 --decode > "${GITHUB_WORKSPACE}/debug.keystore" || rm -f "${GITHUB_WORKSPACE}/debug.keystore"
+            fi
+            if [ ! -s "${GITHUB_WORKSPACE}/debug.keystore" ] || ! keytool -list -keystore "${GITHUB_WORKSPACE}/debug.keystore" -storepass android > /dev/null 2>&1; then
+              echo "Generating fallback debug.keystore for CI build."
+              rm -f "${GITHUB_WORKSPACE}/debug.keystore"
+              keytool -genkeypair \
+                -keystore "${GITHUB_WORKSPACE}/debug.keystore" \
+                -alias androiddebugkey \
+                -storepass android \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
             fi
             echo "build_type=debug" >> "$GITHUB_OUTPUT"
             echo "gradle_task=assembleDebug" >> "$GITHUB_OUTPUT"
@@ -128,13 +155,21 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GRADLE_TASK: ${{ steps.signing.outputs.gradle_task }}
+          APP_VER_CODE: ${{ steps.meta.outputs.version_code }}
+          APP_VER_NAME: ${{ steps.meta.outputs.version_name }}
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
         run: |
-          ./gradlew :app:${{ steps.signing.outputs.gradle_task }} \
-            -PappVersionCode="${{ steps.meta.outputs.version_code }}" \
-            -PappVersionName="${{ steps.meta.outputs.version_name }}" \
-            -PgithubOwner="${{ github.repository_owner }}" \
-            -PgithubRepo="${{ github.event.repository.name }}" \
-            --no-daemon
+          set -euo pipefail
+          ./gradlew ":app:${GRADLE_TASK}" \
+            -PappVersionCode="${APP_VER_CODE}" \
+            -PappVersionName="${APP_VER_NAME}" \
+            -PgithubOwner="${GH_OWNER}" \
+            -PgithubRepo="${GH_REPO}" \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace
 
       - name: Prepare release APK and update.json manifest
         id: pkg
